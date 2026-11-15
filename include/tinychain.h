@@ -4,8 +4,9 @@
 #include<stdint.h>
 #include<stddef.h>
 #include<stdbool.h>
+#include<math.h>
 
-#ifndef cplusplus
+#ifdef __cplusplus
 extern "C" {
 #endif
 
@@ -33,7 +34,7 @@ typedef void (*tc_node_cb)(uint16_t node_id,float val,void* user_data);
 typedef struct{
     uint8_t op;
     float threshold_min;
-    float threshold max;
+    float threshold_max;
     tc_node_cb callback;
     void* user_ctx;
     uint16_t required_streak;
@@ -54,7 +55,7 @@ typedef struct{
 
     float scale;
     int32_t zero_point;
-    uint8_t dtype
+    uint8_t dtype;
 
     size_t node_count;
     uint16_t _last_argmax_idx;
@@ -62,28 +63,38 @@ typedef struct{
     bool _has_argmax;
 }tc_handle_t;
 
-#define TC_NODE_IGNORE {.op=(uint8_t)TC_OP_DISABLED,.threshold_min=0,.threshold_max=0,.callback=NULL,.user_ctx=NULL,.required_streak=0,.latch_once=false}
+#define TC_INDEX_NONE 0xFFFFU
+
+#define TC_NODE_IGNORE {.op=(uint8_t)TC_OP_DISABLED,.threshold_min=0.0f,.threshold_max=0.0f,.callback=NULL,.user_ctx=NULL,.required_streak=0U,.latch_once=false,._current_streak=0U,._has_fired=false}
 
 #define TC_NODE_BINARY(thresh, streak, latch, fn, ctx) \
-    { .action = (fn), .user_ctx = (ctx), .threshold_min = (thresh), .threshold_max = 0.0f, \
+    { .callback = (fn), .user_ctx = (ctx), .threshold_min = (thresh), .threshold_max = 0.0f, \
       .op = (uint8_t)TC_OP_GREATER, .required_streak = (streak), ._current_streak = 0U, \
       .latch_once = (latch), ._has_fired = false }
 
 #define TC_NODE_DROP(thresh, streak, latch, fn, ctx) \
-    { .action = (fn), .user_ctx = (ctx), .threshold_min = (thresh), .threshold_max = 0.0f, \
-      .op = (uint8_t)TC_OP_LESS, .required_streak = (streak), ._current_streak = 0U, \
+    { .callback = (fn), .user_ctx = (ctx), .threshold_min = (thresh), .threshold_max = 0.0f, \
+      .op = (uint8_t)TC_OP_LESSER, .required_streak = (streak), ._current_streak = 0U, \
       .latch_once = (latch), ._has_fired = false }
 
 #define TC_NODE_ARGMAX(min_conf, streak, latch, fn, ctx) \
-    { .action = (fn), .user_ctx = (ctx), .threshold_min = (min_conf), .threshold_max = 0.0f, \
+    { .callback = (fn), .user_ctx = (ctx), .threshold_min = (min_conf), .threshold_max = 0.0f, \
       .op = (uint8_t)TC_OP_ARGMAX, .required_streak = (streak), ._current_streak = 0U, \
       .latch_once = (latch), ._has_fired = false }
 
 #define TC_NODE_RANGE(min_v, max_v, streak, fn, ctx) \
-    { .action = (fn), .user_ctx = (ctx), .threshold_min = (min_v), .threshold_max = (max_v), \
+    { .callback = (fn), .user_ctx = (ctx), .threshold_min = (min_v), .threshold_max = (max_v), \
       .op = (uint8_t)TC_OP_RANGE, .required_streak = (streak), ._current_streak = 0U, \
-      .latch_once = false, ._current_streak = 0U, ._has_fired = false }
+      .latch_once = false, ._has_fired = false }
 
+
+#define TC_INIT_F32(handle_ptr, tensor_ptr, nodes_arr, count) \
+    tc_init((handle_ptr), (const void *)(tensor_ptr), \
+            TC_DTYPE_F32, 1.0f, 0, (nodes_arr), (count))
+
+#define TC_INIT_I8(handle_ptr, tensor_ptr, scale_val, zero_pt, nodes_arr, count) \
+    tc_init((handle_ptr), (const void *)(tensor_ptr), \
+            TC_DTYPE_I8, (scale_val), (zero_pt), (nodes_arr), (count))
 
 #define TC_INIT_TFLM_F32(handle_ptr, tflm_tensor_ptr, nodes_arr, count) \
     tc_init((handle_ptr), (const void *)((tflm_tensor_ptr)->data.f), \
@@ -105,7 +116,7 @@ tc_status_t tc_init(tc_handle_t *h,
 tc_status_t tc_run(tc_handle_t *h);
 tc_status_t tc_reset(tc_handle_t *h);
 
-#ifndef __cplusplus
+#ifdef __cplusplus
 }
 #endif
 

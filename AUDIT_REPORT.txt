@@ -1,0 +1,368 @@
+================================================================================
+TINYCHAIN EMBEDDED FIRMWARE ARCHITECTURE & STATIC CODE DEFECT AUDIT REPORT
+Target Library: TinyChain (include/tinychain.h, src/tinychain.c)
+Standard: ANSI C99 / MISRA-C Guidelines for Safety-Critical Microcontrollers
+Analysis Mode: Read-Only Static Architectural & Deep Data-Flow Audit
+================================================================================
+
+SUMMARY OF AUDIT FINDINGS:
+--------------------------------------------------------------------------------
+Total Identified Issues: 20
+  - [CRITICAL] Severity: 10
+  - [HIGH]     Severity:  4
+  - [MEDIUM]   Severity:  4
+  - [LOW]      Severity:  2
+--------------------------------------------------------------------------------
+
+
+================================================================================
+1. [CRITICAL] SEVERITY FINDINGS
+================================================================================
+
+[CRITICAL-01]
+Category:           Memory Safety & Compiler Diagnostics
+Location:           include/tinychain.h, Lines 36 and 57
+Technical Analysis:
+The header file contains two fatal syntax errors in core type definitions:
+1. Line 36 defines member "float threshold max;" with a space instead of an
+   underscore.
+2. Line 57 defines member "uint8_t dtype" without a terminating semicolon.
+These defects immediately halt compilation across any translation unit that
+includes tinychain.h. On bare-metal toolchains (GCC ARM Embedded, Clang, IAR),
+pre-compilation checks abort with parse errors before AST generation.
+Mitigation Strategy:
+Replace line 36 with "float threshold_max;" and terminate line 57 with a
+semicolon ("uint8_t dtype;").
+
+--------------------------------------------------------------------------------
+
+[CRITICAL-02]
+Category:           Portability & Linkage Grammar
+Location:           include/tinychain.h, Lines 8-10 and 108-110
+Technical Analysis:
+The conditional compilation guard for C++ linkage uses "#ifndef cplusplus"
+instead of "#ifdef __cplusplus". In standard C99 compilation mode, the identifier
+"cplusplus" is never defined. Consequently, the preprocessor evaluates the
+block as true and emits "extern \"C\" {" directly into the C translation unit.
+Because "extern \"C\"" is a C++ language extension, standard C compilers halt
+with a syntax error. Similarly, line 108 uses "#ifndef __cplusplus", causing an
+unmatched closing brace to be compiled in C mode.
+Mitigation Strategy:
+Wrap extern "C" blocks with standard "#ifdef __cplusplus" ... "#endif".
+
+--------------------------------------------------------------------------------
+
+[CRITICAL-03]
+Category:           Struct Member Naming Conflict & Macro Expansion
+Location:           include/tinychain.h, Line 37 vs Lines 67-85; src/tinychain.c Line 121
+Technical Analysis:
+In struct tc_node_t (line 37), the function pointer is named "callback":
+"tc_node_cb callback;".
+However, the static initialization macros (TC_NODE_BINARY, TC_NODE_DROP,
+TC_NODE_ARGMAX, TC_NODE_RANGE) populate ".action = (fn)", and the runtime
+engine in src/tinychain.c accesses "n->action".
+Because struct tc_node_t lacks an "action" member, macro expansion and source
+compilation fail with "structure has no member named 'action'".
+Mitigation Strategy:
+Standardize the identifier across the header and source to "action", or enclose
+both "callback" and "action" within an anonymous union inside tc_node_t to
+preserve API backward compatibility.
+
+--------------------------------------------------------------------------------
+
+[CRITICAL-04]
+Category:           Type Enumeration & Preprocessor Misalignment
+Location:           include/tinychain.h, Line 27 vs Line 74
+Technical Analysis:
+The operator enumeration tc_op_t defines "TC_OP_LESSER" (value 3). However,
+macro TC_NODE_DROP expands to ".op = (uint8_t)TC_OP_LESS". The symbol
+"TC_OP_LESS" is undeclared in the enumeration, causing compiler failure when
+any application uses the drop-rule macro.
+Mitigation Strategy:
+Define "#define TC_OP_LESS TC_OP_LESSER" in tinychain.h, or include TC_OP_LESS
+explicitly in the tc_op_t enum declaration.
+
+--------------------------------------------------------------------------------
+
+[CRITICAL-05]
+Category:           Structural Layout & Symbol Mismatch
+Location:           include/tinychain.h, Lines 59-61 vs src/tinychain.c Lines 43, 73, 74, 75
+Technical Analysis:
+Struct tc_handle_t in tinychain.h declares:
+  size_t node_count;
+  uint16_t _last_argmax_idx;
+  uint16_t _eval_cycles;
+However, the implementation in src/tinychain.c accesses:
+  h->num_nodes (lines 43, 73, 138, 149)
+  h->last_argmax_idx (lines 48, 75)
+  h->eval_cycles (lines 74, 173)
+None of these three identifiers exist in the header definition. The compiler
+aborts on unknown member accesses. If compiled in an environment with mismatched
+declarations, memory offsets will diverge, causing out-of-bounds corruption.
+Mitigation Strategy:
+Align member names in tc_handle_t with the implementation by defining:
+uint16_t num_nodes; uint16_t _last_argmax_idx; uint16_t _eval_cycles;
+or use anonymous unions to support both naming styles.
+
+--------------------------------------------------------------------------------
+
+[CRITICAL-06]
+Category:           Configuration Boundary & Array Indexing
+Location:           src/tinychain.c, Lines 78-99 (tc_init)
+Technical Analysis:
+In tc_init(), the parameter "num_nodes" is declared as scalar "uint16_t num_nodes".
+However, the initialization loop indexes this scalar directly:
+  num_nodes[i]._current_streak = 0;
+  num_nodes[i]._has_fired = 0;
+  if(num_nodes[i].op != ...)
+Attempting array subscripting on an integer scalar violates C99 Section 6.5.2.1.
+More critically, the caller's rule array ("nodes_array") is never initialized;
+its streak counters and latch flags remain uninitialized dirty SRAM.
+Mitigation Strategy:
+Replace all occurrences of "num_nodes[i]" in the loop with "nodes_array[i]",
+preferably indexing via pointer "tc_node_t *n = &nodes_array[i];".
+
+--------------------------------------------------------------------------------
+
+[CRITICAL-07]
+Category:           State Machine & ArgMax Detection Failure
+Location:           src/tinychain.c, Line 95 (tc_init)
+Technical Analysis:
+Line 95 executes: "num_nodes[i]._has_argmax = true;".
+Beyond the scalar indexing bug, "_has_argmax" belongs to tc_handle_t, not
+tc_node_t. Because the assignment fails to update "h->_has_argmax", the handle
+flag remains permanently false (as set on line 76).
+Consequently, Pass-1 ArgMax scanning in tc_run() ("if (h->_has_argmax)") is
+permanently bypassed, disabling all competitive multiclass classification rules.
+Mitigation Strategy:
+Assign the handle flag directly: "h->_has_argmax = true;" when any node in
+nodes_array has op == TC_OP_ARGMAX.
+
+--------------------------------------------------------------------------------
+
+[CRITICAL-08]
+Category:           Syntax Error & Control Flow Corruption
+Location:           src/tinychain.c, Lines 18-21 (tc_check_op)
+Technical Analysis:
+Line 18 begins a switch statement: "switch((tc_op_t)n->op)".
+Lines 19-21 contain an unexecutable configuration validation check accidentally
+pasted directly inside the switch body before any case label:
+  {if ((num_nodes == 0U) || ((dtype != TC_DTYPE_F32) && (scale <= 0.0f))) {
+      return TC_ERR_INVALID_CFG;
+  }}
+This code references undeclared identifiers "num_nodes", "dtype", and "scale",
+and attempts to return a tc_status_t error code from a function whose signature
+specifies a bool return type. The compiler halts immediately.
+Mitigation Strategy:
+Delete lines 19-21 entirely from tc_check_op().
+
+--------------------------------------------------------------------------------
+
+[CRITICAL-09]
+Category:           Mathematical Inversion & Condition Failure
+Location:           src/tinychain.c, Line 25 (tc_check_op)
+Technical Analysis:
+The drop-threshold evaluation is written as:
+  case TC_OP_LESSER: return (val < n->threshold_max);
+Macro TC_NODE_DROP initializes ".threshold_min = (thresh), .threshold_max = 0.0f".
+By comparing "val" against "threshold_max" (which is 0.0f), the condition tests
+whether the signal is negative rather than whether it dropped below the specified
+threshold. For example, a drop threshold of 0.20 will evaluate as (val < 0.0f),
+causing false negatives on all valid readings between 0.0f and 0.20f.
+Mitigation Strategy:
+Change line 25 to evaluate: "return (val < n->threshold_min);".
+
+--------------------------------------------------------------------------------
+
+[CRITICAL-10]
+Category:           Hysteresis Debounce & Latch Bypass
+Location:           src/tinychain.c, Lines 164-172 (tc_run)
+Technical Analysis:
+The helper function tc_update_state() (lines 104-124) implements the streak
+debounce counter and single-shot latch filter. However, inside tc_run(),
+tc_update_state() is never called.
+When tc_check_op() returns true, tc_run() invokes n->action() immediately on the
+first positive frame, completely bypassing "required_streak" and "latch_once".
+At runtime on an MCU, this causes catastrophic actuator chatter: relays toggle
+rapidly at inference frequency and proportional control loops fire unthrottled.
+Mitigation Strategy:
+Route condition successes through tc_update_state(n, i, val), dispatching the
+callback only when the streak threshold and latch condition are satisfied.
+
+
+================================================================================
+2. [HIGH] SEVERITY FINDINGS
+================================================================================
+
+[HIGH-01]
+Category:           Type Safety & Void Arithmetic
+Location:           src/tinychain.c, Line 170 (tc_run)
+Technical Analysis:
+Line 170 executes: "actions_fired += n->action(i,val,n->user_ctx);".
+The function pointer type tc_node_cb is defined with a void return type:
+"typedef void (*tc_node_cb)(...);".
+In ISO C99 Section 6.5.16, adding an expression of type void to an integer
+variable is illegal. GCC and Clang reject this with "error: void value not
+ignored as it ought to be".
+Mitigation Strategy:
+Invoke the action callback as an independent statement:
+"n->action(i, val, n->user_ctx);", and increment actions_fired separately.
+
+--------------------------------------------------------------------------------
+
+[HIGH-02]
+Category:           API Contract & Status Code Inversion
+Location:           src/tinychain.c, Line 174 (tc_run)
+Technical Analysis:
+The function prototype specifies a status return type: "tc_status_t tc_run(...)".
+At line 174, the function executes: "return actions_fired;".
+The enum tc_status_t defines TC_OK as 0 and errors as negative integers (-1, -2).
+If an inference pass successfully fires 1 action, tc_run() returns 1.
+If the caller follows standard embedded idiom ("if (tc_run(&h) != TC_OK)"),
+the caller interprets the successful execution as an error condition.
+Mitigation Strategy:
+Always return TC_OK upon successful completion. Provide an optional pointer
+parameter "uint16_t *actions_dispatched" if the caller requires a count.
+
+--------------------------------------------------------------------------------
+
+[HIGH-03]
+Category:           Numerical Integrity & IEEE-754 NaN Poisoning
+Location:           src/tinychain.c, Lines 137-147 (tc_run)
+Technical Analysis:
+The Pass-1 ArgMax scan computes:
+  float max_val = tc_read_val(h, 0U); uint16_t max_idx = 0;
+  for (uint16_t i = 1; i < h->num_nodes; i++) {
+      float v = tc_read_val(h, i);
+      if (v > max_val) { max_val = v; max_idx = i; }
+  }
+If tensor element 0 contains NaN (produced by preceding layer numerical fault),
+all IEEE-754 comparisons ("v > max_val") return false. Consequently, max_idx
+remains locked at 0 regardless of subsequent probabilities.
+Furthermore, in Pass 2, the check "(val >= n->threshold_min)" returns false on
+NaN, silently suppressing output without raising an error.
+Mitigation Strategy:
+Validate tensor values against isnan() during Pass 1, or initialize max_val to
+-INFINITY while explicitly skipping NaN values.
+
+--------------------------------------------------------------------------------
+
+[HIGH-04]
+Category:           Configuration Boundary & Quantization Scale
+Location:           src/tinychain.c, Line 59 (tc_init)
+Technical Analysis:
+Line 59 validates quantization scale via:
+  if ((num_nodes == 0U) || ((dtype != TC_DTYPE_F32) && (scale <= 0.0f)))
+If a corrupted float representing NaN is passed as scale, the IEEE-754 comparison
+"scale <= 0.0f" evaluates to false. The NaN scale passes initialization and is
+subsequently multiplied into every quantized tensor sample during dequantization,
+rendering all model outputs invalid.
+Mitigation Strategy:
+Validate scale using: "if (!(scale > 0.0f) || isinf(scale)) return TC_ERR_INVALID_CFG;".
+
+
+================================================================================
+3. [MEDIUM] SEVERITY FINDINGS
+================================================================================
+
+[MEDIUM-01]
+Category:           Quantization Arithmetic & Integer Precision Loss
+Location:           src/tinychain.c, Line 10 (tc_read_val)
+Technical Analysis:
+Dequantization is computed as:
+  ((float)h->tensor.i8[idx] - (float)h->zero_point) * h->scale;
+Both the 8-bit sample and the 32-bit zero point are independently converted to
+single-precision float (24-bit significand) before subtraction.
+If zero_point exceeds +/- 16,777,216 (which can occur on corrupted parameters),
+converting int32_t to float loses lower significant bits.
+Performing subtraction in the 32-bit signed integer domain preserves exact
+mathematical precision before floating-point scaling.
+Mitigation Strategy:
+Compute subtraction in int32_t:
+"return ((float)((int32_t)h->tensor.i8[idx] - h->zero_point)) * h->scale;".
+
+--------------------------------------------------------------------------------
+
+[MEDIUM-02]
+Category:           State Machine & Cache Persistence
+Location:           src/tinychain.c, Lines 136-147 (tc_run)
+Technical Analysis:
+In Pass 1, tc_run() calculates the global maximum index in local variable
+"max_idx". However, it never writes this result into "h->last_argmax_idx".
+The handle's cached argmax index remains permanently initialized to
+TC_INDEX_NONE, rendering it useless for external inspection or telemetry.
+Mitigation Strategy:
+Add "h->last_argmax_idx = max_idx;" immediately after the Pass-1 scan loop.
+
+--------------------------------------------------------------------------------
+
+[MEDIUM-03]
+Category:           Linkage & Portability
+Location:           src/tinychain.c, Line 36 (tc_reset)
+Technical Analysis:
+In tinychain.h, tc_reset is declared with external linkage:
+  tc_status_t tc_reset(tc_handle_t *h);
+In src/tinychain.c, it is defined as:
+  static inline tc_status_t tc_reset(tc_handle_t *h)
+The "static" specifier restricts visibility to tinychain.c. Any external caller
+attempting to invoke tc_reset() fails during linking with an undefined reference.
+Mitigation Strategy:
+Remove "static inline" from the definition in src/tinychain.c.
+
+--------------------------------------------------------------------------------
+
+[MEDIUM-04]
+Category:           Re-Entrancy & Concurrency Hazard
+Location:           src/tinychain.c, Lines 149-172 (tc_run)
+Technical Analysis:
+TinyChain handles maintain no execution guard lock. If an invoked hardware action
+callback invokes tc_reset() or tc_run() on the same handle, the traversal loop
+in tc_run() continues iterating over modified streak counters and state flags.
+On RTOS platforms with preemption, concurrent execution across threads produces
+undefined behavior.
+Mitigation Strategy:
+Add an internal "bool _is_evaluating" flag in tc_handle_t. Return
+TC_ERR_INVALID_CFG if re-entered while an evaluation pass is active.
+
+
+================================================================================
+4. [LOW] SEVERITY FINDINGS
+================================================================================
+
+[LOW-01]
+Category:           Memory Layout & Struct Padding
+Location:           include/tinychain.h, Lines 33-63
+Technical Analysis:
+In struct tc_node_t:
+- "uint8_t op" (1 byte) followed by "float threshold_min" (4-byte alignment)
+  causes 3 bytes of compiler padding.
+- "bool latch_once" (1 byte) followed by "uint16_t _current_streak" (2-byte
+  alignment) causes 1 byte of compiler padding.
+Each node consumes 4 bytes of wasted RAM. For a 32-node model routing table,
+128 bytes of SRAM are lost.
+In struct tc_handle_t, "uint8_t dtype" causes 3 or 7 bytes of padding before
+the next pointer or size_t field.
+Mitigation Strategy:
+Reorder struct members by descending natural alignment: pointers, floats,
+uint16_t, uint8_t, and bool.
+
+--------------------------------------------------------------------------------
+
+[LOW-02]
+Category:           MISRA C:2012 Compliance & Macro Side Effects
+Location:           include/tinychain.h, Lines 92-95 (TC_INIT_TFLM_I8)
+Technical Analysis:
+The macro TC_INIT_TFLM_I8 evaluates argument "tflm_tensor_ptr" three times:
+  (tflm_tensor_ptr)->data.int8
+  (tflm_tensor_ptr)->params.scale
+  (tflm_tensor_ptr)->params.zero_point
+If an expression with side effects (e.g., "get_next_tensor()++") is passed,
+the side effects execute three times, violating MISRA C:2012 Rule 20.10.
+Mitigation Strategy:
+Implement initialization helpers as static inline functions instead of
+preprocessor macros.
+
+================================================================================
+END OF AUDIT REPORT
+================================================================================
+

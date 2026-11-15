@@ -1,155 +1,147 @@
 # TinyChain
 
-TinyChain is a zero-allocation, ANSI C99 dispatch library that routes 1D edge machine learning inference output tensors directly to hardware actuation callbacks using static rule tables, streak-based hysteresis, and latching.
+TinyChain is a zero-allocation ANSI C99 dispatch library that maps 1D Edge AI model output tensors directly to hardware action callbacks using 1:1 index routing, consecutive-frame hysteresis, and state latching. Designed for bare-metal microcontrollers and Real-Time Operating Systems (RTOS), it executes in-place without dynamic heap memory allocation or intermediate tensor buffers.
 
-## Overview & Problem Statement
+## Problem Statement
 
-### Embedded ML Actuation Challenges
-Edge machine learning inference engines—such as TensorFlow Lite for Microcontrollers—produce raw numerical arrays (1D tensors) representing class probabilities, anomaly scores, or continuous regression values. Connecting these tensor outputs to physical hardware actuators (relays, GPIO pins, PWM timers, motor drivers) introduces recurring engineering issues inside the microcontroller super-loop or RTOS task:
+* **Tight Peripheral Coupling:** Manual `if-else` branching and imperative `argmax` loops tightly couple raw model output tensor indices to hardware driver calls inside the application super-loop.
+* **Actuator Signal Chatter:** Marginal probability oscillations across successive inference cycles cause rapid, uncontrolled toggling of mechanical relays, GPIO lines, and motor drivers near threshold boundaries.
+* **Dynamic Memory Overhead:** Dynamic memory allocation (`malloc`/`free`) and intermediate floating-point staging buffers introduce non-deterministic execution latency, heap fragmentation risks, and unnecessary SRAM consumption on resource-constrained microcontrollers.
 
-1. **Signal Chatter (Threshold Oscillation):** Output values near decision thresholds fluctuate rapidly across consecutive inference cycles due to sensor noise and marginal predictions. Directly mapping these values to actuators causes rapid, uncontrolled toggling (contact chatter, relay wear, and acoustic noise).
-2. **Boilerplate State Management:** Suppressing chatter requires debounce counters, timers, and hysteresis logic. When written ad-hoc with `if-else` blocks and global variables, this logic creates tightly coupled, non-reusable state tracking code across the application.
-3. **Repeated Callback Execution:** Unfiltered super-loops repeatedly invoke callbacks on every frame while a condition remains active. Embedded applications typically require single-shot execution for event-driven triggers (such as alarms or gesture detections) while maintaining continuous stream execution for proportional control (such as motor velocity or PWM duty cycles).
-4. **Competitive Class Selection Overhead:** Multiclass classification models require identifying the tensor element with the maximum probability (`argmax`) and verifying that it exceeds a minimum confidence floor before triggering an action.
+## Quickstart Example
 
-### The TinyChain Solution
-TinyChain eliminates ad-hoc control logic by introducing a static, 1:1 index-mapped routing table (`tc_node_t` array). Each entry `nodes[i]` corresponds directly to output element `tensor[i]`. In a single sequential evaluation pass (`tc_evaluate_f32`), TinyChain evaluates mathematical conditions, increments or resets consecutive frame streak counters (debouncing), enforces single-shot or continuous latching, and invokes bound C function pointers (`tc_action_fn_t`) with a user-defined hardware context pointer (`void *user_ctx`).
+The following self-contained ANSI C99 example configures a 4-output quantized int8 model tensor and dispatches callbacks based on threshold, argmax, and continuous range conditions:
 
-### Target Environment & Constraints
-* **Language Standard:** Strict ANSI C99.
-* **Memory Model:** Zero dynamic memory allocation (`malloc` and `free` are not used). All rule tables and execution handles are statically allocated by the caller at compile or initialization time.
-* **Target Platforms:** Bare-metal microcontrollers and Real-Time Operating Systems (RTOS), including Zephyr RTOS, FreeRTOS, ESP-IDF, and STM32Cube.
+```c
+#include <stdint.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include "tinychain.h"
 
-### Supported Model Types (v1.0)
-* **Linear Regression:** Bounded range checks (`TC_OP_RANGE` / `TC_NODE_REGRESSION`) where `threshold_min <= val <= threshold_max`. Configured for continuous execution (`latch_once = false`) to update proportional actuators (e.g., PWM duty cycles, DAC outputs).
-* **Binary Classification & Anomaly Detection:** Upper and lower threshold evaluations (`TC_OP_GREATER`, `TC_OP_LESS` / `TC_NODE_BINARY`) to detect target states or anomalous sensor behavior.
-* **Multiclass Classification (MCC):** Competitive global maximum checks (`TC_OP_ARGMAX` / `TC_NODE_ARGMAX`) where node `i` must hold the highest numerical value across the entire tensor and satisfy `val >= threshold_min`.
+/* Hardware actuation callbacks */
+static void on_vibration_alert(uint16_t idx, float val, void *ctx) {
+    (void)idx; (void)val;
+    uint32_t pin = *(uint32_t *)ctx;
+    (void)pin; /* Trigger alarm GPIO */
+}
 
-## Execution Flow
+static void on_gesture_detected(uint16_t idx, float val, void *ctx) {
+    (void)idx; (void)val;
+    uint32_t pin = *(uint32_t *)ctx;
+    (void)pin; /* Toggle status LED */
+}
 
-The following diagram illustrates the signal path from model output tensor to hardware callback dispatch:
+static void on_pwm_update(uint16_t idx, float val, void *ctx) {
+    (void)idx;
+    uint32_t channel = *(uint32_t *)ctx;
+    (void)channel; (void)val; /* Adjust PWM duty cycle */
+}
 
-```
-+-----------------------------------------------------------------------+
-|                    Inference Engine Output Tensor                     |
-|              const float tensor[N] = { y_0, y_1, ..., y_N-1 }         |
-+-----------------------------------------------------------------------+
-                                   |
-                                   v
-+-----------------------------------------------------------------------+
-|              TinyChain Evaluation Pass: tc_evaluate_f32()             |
-|                                                                       |
-|   For each index i in [0, N-1] with node = &handle->nodes[i]:         |
-|                                                                       |
-|   +---------------------------------------------------------------+   |
-|   | 1. Condition Evaluation                                       |   |
-|   |    Evaluate tensor[i] against node->op:                       |   |
-|   |    - TC_OP_DISABLED : Skip node                               |   |
-|   |    - TC_OP_GREATER  : tensor[i] > node->threshold_min         |   |
-|   |    - TC_OP_LESS     : tensor[i] < node->threshold_min         |   |
-|   |    - TC_OP_RANGE    : min <= tensor[i] <= max                 |   |
-|   |    - TC_OP_ARGMAX   : i == argmax(tensor) && val >= min       |   |
-|   +---------------------------------------------------------------+   |
-|                                   |                                   |
-|                  +----------------+----------------+                  |
-|                  |                                 |                  |
-|             Condition Met                  Condition Not Met          |
-|                  |                                 |                  |
-|                  v                                 v                  |
-|   +------------------------------+  +-----------------------------+   |
-|   | node->current_streak++       |  | node->current_streak = 0    |   |
-|   +------------------------------+  | node->latched = false       |   |
-|                  |                  +-----------------------------+   |
-|                  v                                                    |
-|   +---------------------------------------------------------------+   |
-|   | 2. Streak Hysteresis Filter                                   |   |
-|   |    Is node->current_streak >= node->required_streak ?         |   |
-|   +---------------------------------------------------------------+   |
-|                  |                                 |                  |
-|                 Yes                                No                 |
-|                  |                                 |                  |
-|                  v                                 v                  |
-|   +-------------------------------+         (Suppress Dispatch)       |
-|   | 3. Latch State Check          |                                   |
-|   |    Is (!node->latched ||      |                                   |
-|   |        !node->latch_once) ?   |                                   |
-|   +-------------------------------+                                   |
-|                  |                |                                   |
-|                 Yes               No (Already Latched)                |
-|                  |                |                                   |
-|                  v                v                                   |
-|   +--------------------+     (Suppress Dispatch)                      |
-|   | Update Latch:      |                                              |
-|   | If latch_once:     |                                              |
-|   |   latched = true   |                                              |
-|   +--------------------+                                              |
-+-----------------------------------------------------------------------+
-                                   |
-                                   v
-+-----------------------------------------------------------------------+
-|                    Hardware Action Callback Dispatch                  |
-|               node->action(i, tensor[i], handle->user_ctx)            |
-+-----------------------------------------------------------------------+
+#define TENSOR_LEN 4U
+
+static uint32_t relay_pin = 12U;
+static uint32_t led_pin   = 13U;
+static uint32_t pwm_ch    = 1U;
+
+/* 1:1 index routing table */
+static tc_node_t rules[TENSOR_LEN] = {
+    [0] = TC_NODE_BINARY(0.80f, 2U, true, on_vibration_alert, &relay_pin),
+    [1] = TC_NODE_IGNORE,
+    [2] = TC_NODE_ARGMAX(0.70f, 3U, true, on_gesture_detected, &led_pin),
+    [3] = TC_NODE_RANGE(0.0f, 100.0f, 1U, on_pwm_update, &pwm_ch)
+};
+
+int main(void) {
+    tc_handle_t handle;
+    int8_t tensor_output[TENSOR_LEN] = { -80, 105, -120, 95 };
+
+    /* Initialize handle with quantization parameters (scale = 0.0078125, zero_point = -128) */
+    tc_status_t status = TC_INIT_I8(&handle, tensor_output, 0.0078125f, -128, rules, TENSOR_LEN);
+    if (status != TC_OK) {
+        return (int)status;
+    }
+
+    /* Inference super-loop */
+    for (uint32_t cycle = 0U; cycle < 10U; cycle++) {
+        /* Run inference engine to update tensor_output, then evaluate */
+        tc_run(&handle);
+    }
+
+    return 0;
+}
 ```
 
-## Core Mechanics
-
-### 1:1 Index Mapping
-TinyChain operates directly on flat 1D output tensors produced by edge neural network runtimes. The routing table is declared as an array of `tc_node_t` structures whose length matches the tensor dimension ($N$). Index $i$ of the node array maps directly to index $i$ of the tensor:
-
-```
-node[0]   <---> tensor[0]
-node[1]   <---> tensor[1]
-...
-node[N-1] <---> tensor[N-1]
+Compile with standard GCC flags:
+```bash
+gcc -std=c99 -Wall -Wextra -Wconversion -Iinclude src/tinychain.c app.c -o app -lm
 ```
 
-During execution, `tc_evaluate_f32()` traverses the table in a single deterministic pass ($O(N)$ overall time complexity, $O(1)$ constant time per element). There are no dynamic lookups, string identifiers, binary search trees, or heap allocations. Unused or irrelevant tensor outputs are marked with `TC_OP_DISABLED` (`TC_NODE_IGNORE()`), allowing the evaluation loop to advance to the next index with minimal instruction overhead.
+## Public API Reference
 
-### Streak Hysteresis (`required_streak`)
-Raw inference values frequently oscillate around decision boundaries across consecutive sampling intervals. Direct thresholding transforms this numeric oscillation into mechanical actuator chatter.
+### Public Functions
 
-TinyChain resolves this using consecutive frame accumulation:
-* Each node maintains an internal counter, `current_streak`.
-* When the node condition evaluates to true during an inference pass, `current_streak` increments by 1.
-* If `current_streak < required_streak`, callback dispatch is inhibited.
-* If the condition evaluates to false at any time, `current_streak` immediately resets to 0.
-* Callback execution occurs only after the condition holds true for `required_streak` consecutive inference passes.
+#### `tc_init`
+```c
+tc_status_t tc_init(tc_handle_t *h, const void *tensor_ptr, tc_dtype_t dtype, float scale, int32_t zero_point, tc_node_t *nodes_array, uint16_t num_nodes);
+```
+* `h`: Pointer to caller-allocated `tc_handle_t` instance.
+* `tensor_ptr`: Pointer to model output tensor buffer.
+* `dtype`: Tensor element data type (`TC_DTYPE_F32` or `TC_DTYPE_I8`).
+* `scale`: Quantization scale factor (must be $> 0.0$ for quantized models; ignored for F32).
+* `zero_point`: Quantization zero-point offset (ignored for F32).
+* `nodes_array`: Pointer to caller-allocated static `tc_node_t` rule array.
+* `num_nodes`: Number of elements in `nodes_array` and `tensor_ptr` (must match tensor dimension).
+* **Return Value:** `TC_OK` (0) on success; `TC_ERR_NULL_PTR` (-1) if any pointer is NULL; `TC_ERR_INVALID_CFG` (-2) if parameters or bounds are invalid.
 
-This mechanism enforces a temporal debounce filter: an event must remain valid over a continuous time window of $(T_{\text{inference}} \times \text{required\_streak})$ before hardware actuators respond.
+#### `tc_run`
+```c
+tc_status_t tc_run(tc_handle_t *h);
+```
+* `h`: Pointer to initialized `tc_handle_t` instance.
+* **Return Value:** `TC_OK` (0) on success; `TC_ERR_NULL_PTR` (-1) if handle, tensor, or rule table is NULL.
 
-### State Latching (`latch_once`)
-Embedded actuators require two distinct operational modes:
-* **Single-Shot Latching (`latch_once = true`):** The action callback executes exactly once when `current_streak` reaches `required_streak`. The internal flag `latched` is set to `true`. While the input condition continues to evaluate to true in subsequent inference cycles, further callback dispatches are suppressed. The latch is released (`latched = false`, `current_streak = 0`) only when the input value breaks the condition. This mode is used for discrete state triggers, relay pulses, alarm notifications, and event-driven interrupts.
-* **Continuous Execution (`latch_once = false`):** The action callback executes on every inference frame for which `current_streak >= required_streak`. If `required_streak = 1`, the callback fires continuously across all frames where the value remains within the bounded interval. This mode is used for proportional control loops, linear regression outputs, and continuous actuator modulation (such as updating a PWM timer compare register or DAC voltage).
+#### `tc_reset`
+```c
+tc_status_t tc_reset(tc_handle_t *h);
+```
+* `h`: Pointer to initialized `tc_handle_t` instance.
+* **Return Value:** `TC_OK` (0) on success; `TC_ERR_NULL_PTR` (-1) if handle or rule table is NULL.
 
-### Competitive Selection (`TC_OP_ARGMAX`)
-In multiclass classification models (e.g., softmax categorical distributions), class outputs are mutually competitive. An action must fire only if its corresponding class holds the highest confidence score across the entire tensor, rather than merely crossing an independent scalar threshold.
+### Initialization Macros
 
-When evaluating nodes configured with `TC_OP_ARGMAX`:
-1. TinyChain computes the global maximum value and its corresponding index across the tensor:
-   $$\text{argmax}(T) = \arg\max_{j} T[j]$$
-2. For any node $i$ configured with `TC_OP_ARGMAX`, the condition is met if and only if:
-   $$i == \arg\max(T) \quad \text{and} \quad T[i] \ge \text{threshold\_min}$$
-3. If the highest confidence score across all classes fails to meet `threshold_min`, the condition fails for all argmax nodes, suppressing execution during ambiguous or low-confidence states.
-4. For all losing indices ($j \ne \arg\max(T)$), the condition evaluates to false, resetting `current_streak` to 0 and clearing any latches.
+* `TC_INIT_F32(handle_ptr, tensor_ptr, nodes_arr, count)`: Initializes handle for a 32-bit float tensor with unit scale (`1.0f`) and zero offset (`0`).
+* `TC_INIT_I8(handle_ptr, tensor_ptr, scale_val, zero_pt, nodes_arr, count)`: Initializes handle for a signed 8-bit quantized tensor with explicit scale and zero point.
+* `TC_INIT_TFLM_F32(handle_ptr, tflm_tensor_ptr, nodes_arr, count)`: Extracts floating-point buffer pointer from a TensorFlow Lite for Microcontrollers `TfLiteTensor*`.
+* `TC_INIT_TFLM_I8(handle_ptr, tflm_tensor_ptr, nodes_arr, count)`: Extracts int8 buffer pointer, scale, and zero point from a TensorFlow Lite for Microcontrollers `TfLiteTensor*`.
 
-## Repository Structure
+## Condition Operators & Rule Macros
+
+| Condition Enum | Rule Macro | Mathematical Evaluation | Dispatch Behavior |
+| :--- | :--- | :--- | :--- |
+| `TC_OP_DISABLED` | `TC_NODE_IGNORE` | None | Evaluation bypassed for this index |
+| `TC_OP_GREATER` | `TC_NODE_BINARY(thresh, streak, latch, fn, ctx)` | `val > thresh` | Dispatches when upper threshold is met |
+| `TC_OP_LESSER` / `TC_OP_LESS` | `TC_NODE_DROP(thresh, streak, latch, fn, ctx)` | `val < thresh` | Dispatches when lower threshold is met |
+| `TC_OP_RANGE` | `TC_NODE_RANGE(min_v, max_v, streak, fn, ctx)` | `min_v <= val <= max_v` | Continuous proportional dispatch (`latch = false`) |
+| `TC_OP_ARGMAX` | `TC_NODE_ARGMAX(min_conf, streak, latch, fn, ctx)` | `idx == argmax(tensor) && val >= min_conf` | Dispatches if node is global tensor maximum |
+
+### Rule Parameter Definition: `TC_NODE_ARGMAX`
+
+```c
+TC_NODE_ARGMAX(min_conf, streak, latch, fn, ctx)
+```
+* `min_conf`: Minimum floating-point confidence threshold required for the competitive maximum to be accepted.
+* `streak`: Number of consecutive positive inference frames required before triggering callback execution.
+* `latch`: Boolean flag (`true` executes callback once until condition clears; `false` executes continuously every frame).
+* `fn`: Function pointer matching `void (*tc_node_cb)(uint16_t node_id, float val, void *user_data)`.
+* `ctx`: User-defined hardware context pointer (`void *`) forwarded directly to the callback.
+
+## Repository Layout & License
 
 ```
 tinychain/
-├── CMakeLists.txt
-├── LICENSE
-├── README.md
-├── include/
-│   └── tinychain.h
-├── src/
-│   └── tinychain.c
-├── examples/
-│   ├── multiclass_gesture.c
-│   └── regression_actuator.c
-└── tests/
-    └── test_tinychain.c
+├── include/tinychain.h    # Public API declarations, operator enums, and static rule macros
+├── src/tinychain.c        # In-place dequantization, argmax scanning, and dispatch engine
+└── LICENSE                # GNU General Public License v3.0 (GPL-3.0)
 ```
 
-
+TinyChain is licensed under the GNU General Public License v3.0. See [LICENSE](LICENSE) for terms.
